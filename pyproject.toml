@@ -1,0 +1,27 @@
+[project]
+name = "light-translate"
+version = "1.0.0"
+description = "轻快离线桌面翻译软件（仿百度翻译桌面端1.0：自动检测、任意语种互译、划译、截屏离线OCR翻译、极简模式、深浅色自适应）"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12,<3.13"
+keywords = ["translator", "offline", "ocr", "desktop", "pyside6", "argostranslate", "rapidocr"]
+dependencies = [
+    "PySide6>=6.7.0",
+    "argostranslate>=1.9.6",
+    "rapidocr-onnxruntime>=1.3.24",
+    "pillow>=10.0.0",
+    "pynput>=1.7.7",
+    "langdetect>=1.0.9",
+]
+
+[project.scripts]
+light-translate = "light_translate.main:main"
+light-translate-models = "light_translate.download_models:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/light_translate"]
