@@ -34,6 +34,7 @@ class MainWindow(QMainWindow):
     request_packages = Signal()
     request_packages_for_pair = Signal(str, str)
     request_settings = Signal()
+    engine_changed = Signal(str)
 
     def __init__(
         self,
@@ -91,6 +92,18 @@ class MainWindow(QMainWindow):
         self._offline_badge.setObjectName("OfflineBadge")
         self._offline_badge.setFixedHeight(26)
         tl.addWidget(self._offline_badge)
+
+        self._engine_combo = QComboBox()
+        self._engine_combo.setToolTip("一键切换翻译引擎：本地离线极速小模型 / 本地 Qwen 大模型")
+        self._engine_combo.setFixedHeight(30)
+        self._engine_combo.setMinimumWidth(116)
+        self._engine_combo.addItem("离线极速", "offline")
+        self._engine_combo.addItem("本地 Qwen", "local_llm")
+        eng_idx = self._engine_combo.findData(self._config.translation_engine)
+        if eng_idx >= 0:
+            self._engine_combo.setCurrentIndex(eng_idx)
+        self._engine_combo.currentIndexChanged.connect(self._on_engine_combo_changed)
+        tl.addWidget(self._engine_combo)
 
         tl.addStretch()
 
@@ -299,15 +312,39 @@ class MainWindow(QMainWindow):
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
 
     def refresh_offline_badge(self) -> None:
-        pairs = self._translator.get_installed_pairs()
-        if pairs:
-            self._offline_badge.setText(f"离线就绪 · {len(pairs)} 个语言包")
+        # Sync engine dropdown with config
+        eng_idx = self._engine_combo.findData(self._config.translation_engine)
+        if eng_idx >= 0 and self._engine_combo.currentIndex() != eng_idx:
+            self._engine_combo.blockSignals(True)
+            self._engine_combo.setCurrentIndex(eng_idx)
+            self._engine_combo.blockSignals(False)
+
+        if self._config.translation_engine == "local_llm":
+            model = self._config.llm_model or "Qwen"
+            short = model if len(model) <= 16 else model[:14] + "…"
+            self._offline_badge.setText(f"本地大模型 · {short}")
             self._offline_badge.setObjectName("OfflineBadge")
         else:
-            self._offline_badge.setText("未安装离线包")
-            self._offline_badge.setObjectName("OfflineBadgeWarn")
+            pairs = self._translator.get_installed_pairs()
+            if pairs:
+                self._offline_badge.setText(f"离线就绪 · {len(pairs)} 个语言包")
+                self._offline_badge.setObjectName("OfflineBadge")
+            else:
+                self._offline_badge.setText("未安装离线包")
+                self._offline_badge.setObjectName("OfflineBadgeWarn")
         self._offline_badge.style().unpolish(self._offline_badge)
         self._offline_badge.style().polish(self._offline_badge)
+
+    def _on_engine_combo_changed(self) -> None:
+        engine = str(self._engine_combo.currentData() or "offline")
+        if engine == self._config.translation_engine:
+            return
+        self._config.translation_engine = engine
+        self._config.save()
+        self.refresh_offline_badge()
+        self.engine_changed.emit(engine)
+        if self._src_edit.toPlainText().strip():
+            self.translate_now()
 
     def refresh_history(self) -> None:
         self._hist_list.clear()
@@ -377,7 +414,10 @@ class MainWindow(QMainWindow):
 
         self._seq += 1
         seq = self._seq
-        self._status_lbl.setText("正在离线翻译…")
+        if self._config.translation_engine == "local_llm":
+            self._status_lbl.setText(f"本地大模型 ({self._config.llm_model}) 翻译中…")
+        else:
+            self._status_lbl.setText("正在离线翻译…")
 
         def _worker() -> None:
             res = self._translator.translate(text, source_lang=src, target_lang=dst)
@@ -397,12 +437,18 @@ class MainWindow(QMainWindow):
 
         if res.error:
             self._dst_edit.setPlainText(res.error)
-            self._status_lbl.setText("需要安装对应离线语言包")
-            self._missing_pair = (res.detected_source_lang, res.target_lang)
-            self._dl_missing_btn.show()
+            if res.engine == "local_llm":
+                self._status_lbl.setText("本地大模型连接失败")
+                self._missing_pair = None
+                self._dl_missing_btn.hide()
+            else:
+                self._status_lbl.setText("需要安装对应离线语言包")
+                self._missing_pair = (res.detected_source_lang, res.target_lang)
+                self._dl_missing_btn.show()
         else:
             self._dst_edit.setPlainText(res.translated_text)
-            self._status_lbl.setText(f"离线翻译完成 · {res.elapsed_ms} ms")
+            tag = f"本地 Qwen ({self._config.llm_model})" if res.engine == "local_llm" else "离线极速"
+            self._status_lbl.setText(f"{tag} · {res.elapsed_ms} ms")
             self._missing_pair = None
             self._dl_missing_btn.hide()
             if self._on_translated:

@@ -47,6 +47,7 @@ class TranslationResult:
     target_lang: str
     elapsed_ms: int
     offline: bool = True
+    engine: str = "offline"
     error: str | None = None
 
 
@@ -400,3 +401,72 @@ class OfflineTranslator:
                     argos_pkg.uninstall_package(p)
                     self._ct2_cache.pop((from_code, to_code), None)
                     return
+
+
+class HybridTranslator:
+    """Unified translation router switching seamlessly between offline Argos NMT and local Qwen LLM."""
+
+    def __init__(self, config: Any) -> None:
+        from light_translate.core.llm_translator import LocalLLMTranslator
+
+        self._config = config
+        self.offline_engine = OfflineTranslator()
+        self.llm_engine = LocalLLMTranslator(config)
+
+    @property
+    def current_engine(self) -> str:
+        return str(getattr(self._config, "translation_engine", "offline") or "offline")
+
+    def engine_display_name(self) -> str:
+        if self.current_engine == "local_llm":
+            model = str(getattr(self._config, "llm_model", "Qwen") or "Qwen")
+            short_model = model if len(model) <= 18 else model[:16] + "…"
+            return f"本地模型 · {short_model}"
+        return "离线极速"
+
+    def translate(self, text: str, source_lang: str = "auto", target_lang: str = "zh") -> TranslationResult:
+        if self.current_engine == "local_llm":
+            return self.llm_engine.translate(text, source_lang=source_lang, target_lang=target_lang)
+        return self.offline_engine.translate(text, source_lang=source_lang, target_lang=target_lang)
+
+    # Delegate Argos package management methods transparently
+    def get_installed_pairs(self) -> list[tuple[str, str]]:
+        return self.offline_engine.get_installed_pairs()
+
+    def get_installed_language_codes(self) -> list[str]:
+        return self.offline_engine.get_installed_language_codes()
+
+    def has_zh_en_ready(self) -> bool:
+        return self.offline_engine.has_zh_en_ready()
+
+    def plan_required_packages(
+        self,
+        lang_a: str,
+        lang_b: str,
+        bidirectional: bool = True,
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        return self.offline_engine.plan_required_packages(lang_a, lang_b, bidirectional=bidirectional)
+
+    def list_package_catalog(self) -> list[PackageInfo]:
+        return self.offline_engine.list_package_catalog()
+
+    def fetch_remote_catalog(self) -> list[PackageInfo]:
+        return self.offline_engine.fetch_remote_catalog()
+
+    def install_packages(
+        self,
+        pairs: list[tuple[str, str]],
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> list[tuple[str, str]]:
+        return self.offline_engine.install_packages(pairs, progress_cb=progress_cb)
+
+    def install_package(
+        self,
+        from_code: str,
+        to_code: str,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> None:
+        self.offline_engine.install_package(from_code, to_code, progress_cb=progress_cb)
+
+    def uninstall_package(self, from_code: str, to_code: str) -> None:
+        self.offline_engine.uninstall_package(from_code, to_code)

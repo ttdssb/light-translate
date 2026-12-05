@@ -110,6 +110,7 @@ class FloatingTranslationCard(QWidget):
 
     _result_ready = Signal(int, object)
     open_in_main = Signal(str, str)  # source_text, target_lang
+    toggle_engine = Signal()
 
     def __init__(
         self,
@@ -207,7 +208,14 @@ class FloatingTranslationCard(QWidget):
 
         footer.addStretch()
 
-        self._open_main_btn = QPushButton("主窗口打开")
+        self._switch_engine_btn = QPushButton("切 Qwen")
+        self._switch_engine_btn.setObjectName("GhostBtn")
+        self._switch_engine_btn.setFixedHeight(28)
+        self._switch_engine_btn.setToolTip("在「离线极速」与「本地 Qwen」之间一键切换并重译")
+        self._switch_engine_btn.clicked.connect(self._on_toggle_engine)
+        footer.addWidget(self._switch_engine_btn)
+
+        self._open_main_btn = QPushButton("主窗口")
         self._open_main_btn.setObjectName("GhostBtn")
         self._open_main_btn.setFixedHeight(28)
         self._open_main_btn.clicked.connect(self._emit_open_main)
@@ -266,12 +274,21 @@ class FloatingTranslationCard(QWidget):
 
         if res.error:
             self._dst_view.setPlainText(res.error)
-            self._status_lbl.setText("缺少离线包")
+            self._status_lbl.setText("本地模型未连接" if res.engine == "local_llm" else "缺少离线包")
         else:
             self._dst_view.setPlainText(res.translated_text)
-            self._status_lbl.setText(f"离线翻译 · {res.elapsed_ms} ms")
+            tag = "本地 Qwen" if res.engine == "local_llm" else "离线极速"
+            self._status_lbl.setText(f"{tag} · {res.elapsed_ms} ms")
             if self._on_translated:
                 self._on_translated(res)
+        self._switch_engine_btn.setText("切极速" if res.engine == "local_llm" else "切 Qwen")
+
+    def _on_toggle_engine(self) -> None:
+        self.toggle_engine.emit()
+        if self._source_text:
+            dst = str(self._target_combo.currentData() or "zh")
+            self._dst_view.setPlainText("正在切换引擎重新翻译…")
+            self._run_translation(source_lang="auto", target_lang=dst)
 
     def _on_target_changed(self) -> None:
         if not self._source_text:

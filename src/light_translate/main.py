@@ -15,7 +15,7 @@ from light_translate.core.selection_monitor import (
     get_clipboard_seq,
     send_safe_ctrl_c,
 )
-from light_translate.core.translator import OfflineTranslator, TranslationResult
+from light_translate.core.translator import HybridTranslator, TranslationResult
 from light_translate.ui.main_window import MainWindow
 from light_translate.ui.minimal_window import MinimalWindow
 from light_translate.ui.package_dialog import PackageManagerDialog
@@ -48,7 +48,7 @@ class LightTranslateApp(QObject):
         self._is_dark = resolve_is_dark(self.config.theme)
         self.qt_app.setStyleSheet(build_stylesheet(self._is_dark))
         self.history = HistoryStore(max_items=self.config.max_history)
-        self.translator = OfflineTranslator()
+        self.translator = HybridTranslator(self.config)
         self.ocr_engine = OfflineOCREngine()
         self.monitor = SelectionMonitor()
 
@@ -108,6 +108,7 @@ class LightTranslateApp(QObject):
         self.main_window.request_packages.connect(self.open_packages)
         self.main_window.request_packages_for_pair.connect(self.open_packages_for_pair)
         self.main_window.request_settings.connect(self.open_settings)
+        self.main_window.engine_changed.connect(self._on_engine_changed)
 
         # Minimal window actions
         self.minimal_window.switch_to_main.connect(self.switch_to_main)
@@ -116,6 +117,7 @@ class LightTranslateApp(QObject):
         # Selection bubble -> safe capture & floating card -> main window
         self.bubble.clicked.connect(self._capture_and_translate_at)
         self.floating_card.open_in_main.connect(self._open_in_main_with_text)
+        self.floating_card.toggle_engine.connect(self._toggle_engine_mode)
 
         # Screenshot overlay -> OCR result dialog
         self.screenshot_overlay.captured.connect(
@@ -156,6 +158,12 @@ class LightTranslateApp(QObject):
         self._act_sel_toggle.setChecked(self.config.selection_enabled)
         self._act_sel_toggle.toggled.connect(self._toggle_selection_enabled)
         menu.addAction(self._act_sel_toggle)
+
+        self._act_llm_toggle = QAction("使用本地 Qwen 大模型翻译", menu)
+        self._act_llm_toggle.setCheckable(True)
+        self._act_llm_toggle.setChecked(self.config.translation_engine == "local_llm")
+        self._act_llm_toggle.toggled.connect(self._toggle_llm_from_tray)
+        menu.addAction(self._act_llm_toggle)
 
         act_pkg = QAction("离线语言包管理…", menu)
         act_pkg.triggered.connect(self.open_packages)
@@ -328,6 +336,10 @@ class LightTranslateApp(QObject):
         apply_windows_titlebar_theme(dlg, self._is_dark)
         if dlg.exec():
             self._apply_theme()
+            self.main_window.refresh_offline_badge()
+            self._act_llm_toggle.blockSignals(True)
+            self._act_llm_toggle.setChecked(self.config.translation_engine == "local_llm")
+            self._act_llm_toggle.blockSignals(False)
             self._act_sel_toggle.blockSignals(True)
             self._act_sel_toggle.setChecked(self.config.selection_enabled)
             self._act_sel_toggle.blockSignals(False)
@@ -339,6 +351,23 @@ class LightTranslateApp(QObject):
                 hotkey_show_main=self.config.hotkey_show_main,
                 hotkey_minimal=self.config.hotkey_minimal,
             )
+
+    def _on_engine_changed(self, engine: str) -> None:
+        self._act_llm_toggle.blockSignals(True)
+        self._act_llm_toggle.setChecked(engine == "local_llm")
+        self._act_llm_toggle.blockSignals(False)
+
+    def _toggle_llm_from_tray(self, checked: bool) -> None:
+        self.config.translation_engine = "local_llm" if checked else "offline"
+        self.config.save()
+        self.main_window.refresh_offline_badge()
+
+    def _toggle_engine_mode(self) -> None:
+        new_engine = "offline" if self.config.translation_engine == "local_llm" else "local_llm"
+        self.config.translation_engine = new_engine
+        self.config.save()
+        self.main_window.refresh_offline_badge()
+        self._on_engine_changed(new_engine)
 
     def _toggle_selection_enabled(self, checked: bool) -> None:
         self.config.selection_enabled = checked

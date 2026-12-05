@@ -27,6 +27,12 @@ class AppConfig:
     always_on_top: bool = False
     auto_copy_ocr: bool = False
     theme: str = "system"  # "system" | "light" | "dark"
+    # Translation engine: "offline" (Argos CTranslate2) | "local_llm" (Local Qwen via Ollama/OpenAI API)
+    translation_engine: str = "offline"
+    llm_base_url: str = "http://127.0.0.1:11434"
+    llm_model: str = "qwen2.5:7b"
+    llm_disable_thinking: bool = True
+    llm_timeout_sec: int = 45
     max_history: int = 100
     window_geometry: list[int] = field(default_factory=lambda: [240, 160, 860, 520])
 

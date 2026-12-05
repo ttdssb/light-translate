@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from langdetect import DetectorFactory, LangDetectException, detect
+from langdetect import DetectorFactory, LangDetectException, detect_langs
 
 # Make langdetect deterministic across runs
 DetectorFactory.seed = 42
@@ -74,12 +74,19 @@ def detect_language(text: str) -> str:
     if arabic_count >= 2 and arabic_count >= latin_count:
         return "ar"
 
-    # Short pure-ASCII words are overwhelmingly English in typical usage
-    if len(sample) <= 12 and latin_count > 0:
+    # Short pure-ASCII words/phrases are overwhelmingly English; avoid langdetect misclassifying as sv/da/nl
+    is_pure_ascii = all(ord(ch) < 128 for ch in sample)
+    if is_pure_ascii and len(sample) <= 28 and latin_count > 0:
         return "en"
 
     try:
-        lang = detect(sample)
+        candidates = detect_langs(sample)
+        if not candidates:
+            return "en"
+        top = candidates[0]
+        if is_pure_ascii and top.lang != "en" and (top.prob < 0.92 or any(c.lang == "en" and c.prob >= 0.15 for c in candidates)):
+            return "en"
+        lang = top.lang
         if lang.startswith("zh"):
             return "zh"
         if lang in SUPPORTED_LANGUAGES:
