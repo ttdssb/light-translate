@@ -61,6 +61,10 @@ class SettingsDialog(QDialog):
         self._sel_enable.setChecked(self._config.selection_enabled)
         form.addRow(self._sel_enable)
 
+        self._hide_on_snip = QCheckBox("截屏翻译时自动隐藏本应用窗口（避免遮挡待截图内容）")
+        self._hide_on_snip.setChecked(self._config.hide_on_screenshot)
+        form.addRow(self._hide_on_snip)
+
         self._sel_mode = QComboBox()
         self._sel_mode.addItem("划词后弹出「译」小图标，点击翻译（推荐）", "icon")
         self._sel_mode.addItem("划词松开后立即弹出译文卡片（极速）", "direct")
@@ -185,6 +189,7 @@ class SettingsDialog(QDialog):
     def _save(self) -> None:
         self._config.theme = str(self._theme_combo.currentData() or "system")
         self._config.selection_enabled = self._sel_enable.isChecked()
+        self._config.hide_on_screenshot = self._hide_on_snip.isChecked()
         self._config.selection_mode = str(self._sel_mode.currentData() or "icon")
         self._config.hotkey_selection = self._hk_sel.text().strip() or "<alt>+d"
         self._config.hotkey_screenshot = self._hk_snip.text().strip() or "<alt>+s"

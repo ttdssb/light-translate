@@ -25,6 +25,7 @@ class AppConfig:
     hotkey_show_main: str = "<alt>+q"
     hotkey_minimal: str = "<alt>+m"
     always_on_top: bool = False
+    hide_on_screenshot: bool = True
     auto_copy_ocr: bool = False
     theme: str = "system"  # "system" | "light" | "dark"
     # Translation engine: "offline" (Argos CTranslate2) | "local_llm" (Local Qwen via Ollama/OpenAI API)

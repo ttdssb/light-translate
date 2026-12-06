@@ -37,6 +37,7 @@ class LightTranslateApp(QObject):
         super().__init__()
         self.qt_app = qt_app
         self._capture_busy = False
+        self._hidden_for_screenshot: tuple[bool, bool] = (False, False)
         self._capture_ready.connect(self._on_capture_ready)
         self.qt_app.setQuitOnLastWindowClosed(False)
         self.qt_app.setApplicationName(APP_NAME)
@@ -119,10 +120,9 @@ class LightTranslateApp(QObject):
         self.floating_card.open_in_main.connect(self._open_in_main_with_text)
         self.floating_card.toggle_engine.connect(self._toggle_engine_mode)
 
-        # Screenshot overlay -> OCR result dialog
-        self.screenshot_overlay.captured.connect(
-            lambda img, pix: self.screenshot_dialog.process_capture(img, pix, self.config.target_lang)
-        )
+        # Screenshot overlay -> in-place image translation dialog
+        self.screenshot_overlay.captured.connect(self._on_screenshot_captured)
+        self.screenshot_overlay.cancelled.connect(self._on_screenshot_cancelled)
         self.screenshot_dialog.request_resnip.connect(self.start_screenshot)
 
         # Global monitor signals (use Qt QCursor.pos() for exact HiDPI coordinates)
@@ -313,8 +313,37 @@ class LightTranslateApp(QObject):
 
     def start_screenshot(self) -> None:
         self.bubble.hide()
-        # Small delay so menu/button fades before screen capture
-        QTimer.singleShot(120, self.screenshot_overlay.begin_capture)
+        self.floating_card.hide()
+        self.screenshot_dialog.hide()
+
+        # Hide our own app windows during screenshot capture so they never obstruct the screen
+        if self.config.hide_on_screenshot:
+            was_main = self.main_window.isVisible()
+            was_minimal = self.minimal_window.isVisible()
+            self._hidden_for_screenshot = (was_main, was_minimal)
+            if was_main:
+                self.main_window.hide()
+            if was_minimal:
+                self.minimal_window.hide()
+            delay_ms = 220
+        else:
+            self._hidden_for_screenshot = (False, False)
+            delay_ms = 120
+
+        # Wait briefly so Windows DWM fade-out completes before grabbing the screen
+        QTimer.singleShot(delay_ms, self.screenshot_overlay.begin_capture)
+
+    def _on_screenshot_captured(self, img, pix) -> None:
+        self._hidden_for_screenshot = (False, False)
+        self.screenshot_dialog.process_capture(img, pix, self.config.target_lang)
+
+    def _on_screenshot_cancelled(self) -> None:
+        was_main, was_minimal = self._hidden_for_screenshot
+        self._hidden_for_screenshot = (False, False)
+        if was_main:
+            self.show_main_window()
+        elif was_minimal:
+            self.minimal_window.show()
 
     def open_packages(self) -> None:
         self.open_packages_for_pair("", "")
