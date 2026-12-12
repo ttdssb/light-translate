@@ -40,6 +40,7 @@ class SelectionBubble(QWidget):
     """
 
     clicked = Signal(int, int)  # x, y
+    hidden = Signal()
 
     def __init__(self) -> None:
         super().__init__(
@@ -103,6 +104,10 @@ class SelectionBubble(QWidget):
         self._hide_timer.stop()
         self.hide()
         self.clicked.emit(self._anchor.x(), self._anchor.y())
+
+    def hideEvent(self, event) -> None:
+        self.hidden.emit()
+        super().hideEvent(event)
 
 
 class FloatingTranslationCard(QWidget):

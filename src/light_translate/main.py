@@ -78,6 +78,7 @@ class LightTranslateApp(QObject):
         self.screenshot_dialog = ScreenshotResultDialog(
             self.ocr_engine,
             self.translator,
+            config=self.config,
             on_translated=lambda r: self._record_history(r, "ocr"),
         )
         self.screenshot_dialog.setWindowIcon(self.icon)
@@ -117,6 +118,7 @@ class LightTranslateApp(QObject):
 
         # Selection bubble -> safe capture & floating card -> main window
         self.bubble.clicked.connect(self._capture_and_translate_at)
+        self.bubble.hidden.connect(lambda: self.monitor.set_bubble_visible(False))
         self.floating_card.open_in_main.connect(self._open_in_main_with_text)
         self.floating_card.toggle_engine.connect(self._toggle_engine_mode)
 
@@ -124,6 +126,7 @@ class LightTranslateApp(QObject):
         self.screenshot_overlay.captured.connect(self._on_screenshot_captured)
         self.screenshot_overlay.cancelled.connect(self._on_screenshot_cancelled)
         self.screenshot_dialog.request_resnip.connect(self.start_screenshot)
+        self.screenshot_dialog.engine_changed.connect(self._on_screenshot_engine_changed)
 
         # Global monitor signals (use Qt QCursor.pos() for exact HiDPI coordinates)
         self.monitor.selection_hint.connect(self._on_selection_hint)
@@ -208,9 +211,11 @@ class LightTranslateApp(QObject):
 
         pos = QCursor.pos()
         self.bubble.show_at(pos.x(), pos.y())
+        self.monitor.set_bubble_visible(True)
 
     def _on_dismiss_bubble(self) -> None:
         if not self.bubble.isVisible():
+            self.monitor.set_bubble_visible(False)
             return
         from PySide6.QtGui import QCursor
 
@@ -218,6 +223,7 @@ class LightTranslateApp(QObject):
         if self.bubble.frameGeometry().adjusted(-8, -8, 8, 8).contains(QCursor.pos()):
             return
         self.bubble.hide()
+        self.monitor.set_bubble_visible(False)
 
     def _on_request_capture_translate(self, _phys_x: int, _phys_y: int) -> None:
         from PySide6.QtGui import QCursor
@@ -336,6 +342,11 @@ class LightTranslateApp(QObject):
     def _on_screenshot_captured(self, img, pix) -> None:
         self._hidden_for_screenshot = (False, False)
         self.screenshot_dialog.process_capture(img, pix, self.config.target_lang)
+        apply_windows_titlebar_theme(self.screenshot_dialog, self._is_dark)
+
+    def _on_screenshot_engine_changed(self, engine: str) -> None:
+        self.main_window.refresh_offline_badge()
+        self._on_engine_changed(engine)
 
     def _on_screenshot_cancelled(self) -> None:
         was_main, was_minimal = self._hidden_for_screenshot

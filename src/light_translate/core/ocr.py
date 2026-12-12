@@ -97,7 +97,11 @@ class OfflineOCREngine:
         if self._engine is None:
             from rapidocr_onnxruntime import RapidOCR
 
-            self._engine = RapidOCR()
+            # Limit ONNX threads so OCR never starves the Windows UI thread
+            try:
+                self._engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+            except TypeError:
+                self._engine = RapidOCR()
         return self._engine
 
     def recognize(self, image: Image.Image) -> OCRResult:

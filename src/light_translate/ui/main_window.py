@@ -373,6 +373,7 @@ class MainWindow(QMainWindow):
             self._detected_chip.setText("")
             self._status_lbl.setText("就绪 · 100% 本地离线")
             return
+        self._debounce.setInterval(700 if self._config.translation_engine == "local_llm" else 320)
         self._debounce.start()
 
     def _on_lang_changed(self) -> None:
@@ -420,8 +421,11 @@ class MainWindow(QMainWindow):
             self._status_lbl.setText("正在离线翻译…")
 
         def _worker() -> None:
+            if seq != self._seq:
+                return
             res = self._translator.translate(text, source_lang=src, target_lang=dst)
-            self._result_ready.emit(seq, res)
+            if seq == self._seq:
+                self._result_ready.emit(seq, res)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -447,8 +451,11 @@ class MainWindow(QMainWindow):
                 self._dl_missing_btn.show()
         else:
             self._dst_edit.setPlainText(res.translated_text)
-            tag = f"本地 Qwen ({self._config.llm_model})" if res.engine == "local_llm" else "离线极速"
-            self._status_lbl.setText(f"{tag} · {res.elapsed_ms} ms")
+            if res.fallback_note:
+                self._status_lbl.setText(f"{res.fallback_note} · {res.elapsed_ms} ms")
+            else:
+                tag = f"本地 Qwen ({self._config.llm_model})" if res.engine == "local_llm" else "离线极速"
+                self._status_lbl.setText(f"{tag} · {res.elapsed_ms} ms")
             self._missing_pair = None
             self._dl_missing_btn.hide()
             if self._on_translated:

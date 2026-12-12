@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 from light_translate.config import MODELS_DIR
@@ -24,19 +27,15 @@ os.environ.setdefault("XDG_CACHE_HOME", str(_XDG_CACHE))
 os.environ.setdefault("XDG_CONFIG_HOME", str(_XDG_CONFIG))
 os.environ.setdefault("ARGOS_PACKAGES_DIR", str(_ARGOS_DIR))
 
-
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;])\s*|(?<=\.)\s+(?=[A-Z0-9\u4e00-\u9fff])")
 
 
-class OfflineSentencizer:
-    """100% pure-Python offline sentence boundary splitter (zero network calls, instant startup)."""
-
-    def split_sentences(self, text: str) -> list[str]:
-        cleaned = text.strip()
-        if not cleaned:
-            return []
-        parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(cleaned) if p.strip()]
-        return parts or [cleaned]
+def _split_sentences(text: str) -> list[str]:
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(cleaned) if p.strip()]
+    return parts or [cleaned]
 
 
 @dataclass
@@ -49,6 +48,7 @@ class TranslationResult:
     offline: bool = True
     engine: str = "offline"
     error: str | None = None
+    fallback_note: str | None = None
 
 
 @dataclass
@@ -59,6 +59,15 @@ class PackageInfo:
     to_name: str
     installed: bool
     package_version: str = ""
+
+
+@dataclass
+class _LocalModelRecord:
+    from_code: str
+    to_code: str
+    package_version: str
+    package_path: Path
+    target_prefix: str = ""
 
 
 # Curated list of popular offline language pairs (direct or pivot via English)
@@ -87,33 +96,65 @@ POPULAR_PAIRS: list[tuple[str, str]] = [
 
 
 class OfflineTranslator:
-    """100% Offline neural machine translation powered by Argos packages + CTranslate2."""
+    """100% Offline NMT loading CTranslate2 + SentencePiece directly (zero torch/stanza import overhead!)."""
 
     def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._sentencizer = OfflineSentencizer()
-        # Cache loaded (pkg, ctranslate2.Translator) per (from_code, to_code)
-        self._ct2_cache: dict[tuple[str, str], tuple[Any, Any]] = {}
+        # Separate lock for inference vs fast metadata reads so UI thread NEVER stalls!
+        self._infer_lock = threading.RLock()
+        self._meta_lock = threading.RLock()
+        # Cache loaded (_LocalModelRecord, SentencePieceProcessor, ctranslate2.Translator)
+        self._engine_cache: dict[tuple[str, str], tuple[_LocalModelRecord, Any, Any]] = {}
+        self._installed_cache: dict[tuple[str, str], _LocalModelRecord] | None = None
 
-    def _import_argos(self):
+    def _scan_installed_records(self, force: bool = False) -> dict[tuple[str, str], _LocalModelRecord]:
+        """Instant (<1ms) lock-free-from-inference scan of local metadata.json files."""
+        with self._meta_lock:
+            if self._installed_cache is not None and not force:
+                return dict(self._installed_cache)
+
+            records: dict[tuple[str, str], _LocalModelRecord] = {}
+            if _ARGOS_DIR.is_dir():
+                for child in _ARGOS_DIR.iterdir():
+                    if not child.is_dir():
+                        continue
+                    meta_file = child / "metadata.json"
+                    model_dir = child / "model"
+                    spm_file = child / "sentencepiece.model"
+                    if not (meta_file.is_file() and model_dir.is_dir() and spm_file.is_file()):
+                        continue
+                    try:
+                        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                        if meta.get("type", "translate") != "translate":
+                            continue
+                        fc = str(meta.get("from_code", "")).strip()
+                        tc = str(meta.get("to_code", "")).strip()
+                        if not fc or not tc:
+                            continue
+                        records[(fc, tc)] = _LocalModelRecord(
+                            from_code=fc,
+                            to_code=tc,
+                            package_version=str(meta.get("package_version", "")),
+                            package_path=child,
+                            target_prefix=str(meta.get("target_prefix", "") or ""),
+                        )
+                    except Exception:
+                        continue
+
+            self._installed_cache = records
+            return dict(records)
+
+    def _import_argos_pkg(self):
+        # Lazily imported ONLY when downloading new packages from the internet (never on startup/inference!)
         import argostranslate.package as argos_pkg
-        import argostranslate.translate as argos_translate
 
-        return argos_pkg, argos_translate
+        return argos_pkg
 
     def get_installed_pairs(self) -> list[tuple[str, str]]:
-        with self._lock:
-            argos_pkg, _ = self._import_argos()
-            return [
-                (p.from_code, p.to_code)
-                for p in argos_pkg.get_installed_packages()
-                if getattr(p, "type", "translate") == "translate"
-            ]
+        return list(self._scan_installed_records().keys())
 
     def get_installed_language_codes(self) -> list[str]:
-        pairs = self.get_installed_pairs()
         codes: set[str] = set()
-        for f, t in pairs:
+        for f, t in self.get_installed_pairs():
             codes.add(f)
             codes.add(t)
         return sorted(codes)
@@ -122,39 +163,44 @@ class OfflineTranslator:
         pairs = set(self.get_installed_pairs())
         return ("en", "zh") in pairs and ("zh", "en") in pairs
 
-    def _get_pair_engine(self, from_code: str, to_code: str) -> tuple[Any, Any] | None:
+    def can_translate_offline(self, src: str, dst: str) -> bool:
+        if src == dst:
+            return True
+        pairs = set(self.get_installed_pairs())
+        if (src, dst) in pairs:
+            return True
+        if src != "en" and dst != "en":
+            return (src, "en") in pairs and ("en", dst) in pairs
+        return False
+
+    def _get_pair_engine(self, from_code: str, to_code: str) -> tuple[_LocalModelRecord, Any, Any] | None:
         key = (from_code, to_code)
-        if key in self._ct2_cache:
-            return self._ct2_cache[key]
+        if key in self._engine_cache:
+            return self._engine_cache[key]
 
-        import ctranslate2
-        from argostranslate import settings as argos_settings
-
-        argos_pkg, _ = self._import_argos()
-        pkg = next(
-            (
-                p
-                for p in argos_pkg.get_installed_packages()
-                if p.from_code == from_code and p.to_code == to_code
-            ),
-            None,
-        )
-        if pkg is None:
+        rec = self._scan_installed_records().get(key)
+        if rec is None:
             return None
 
-        model_path = str(pkg.package_path / "model")
-        ct2_translator = ctranslate2.Translator(
-            model_path,
-            device=argos_settings.device,
-            inter_threads=argos_settings.inter_threads,
-            intra_threads=argos_settings.intra_threads,
-            compute_type=argos_settings.compute_type,
-        )
-        self._ct2_cache[key] = (pkg, ct2_translator)
-        return pkg, ct2_translator
+        import ctranslate2
+        import sentencepiece as spm
 
-    def _translate_direct(self, pkg: Any, ct2_translator: Any, text: str) -> str:
-        _, argos_translate = self._import_argos()
+        sp = spm.SentencePieceProcessor()
+        sp.load(str(rec.package_path / "sentencepiece.model"))
+
+        # Cap CPU threads so background translation NEVER starves the Windows Qt GUI thread!
+        intra_threads = max(2, min(4, (os.cpu_count() or 4) // 2))
+        ct2_translator = ctranslate2.Translator(
+            str(rec.package_path / "model"),
+            device="cpu",
+            inter_threads=1,
+            intra_threads=intra_threads,
+            compute_type="auto",
+        )
+        self._engine_cache[key] = (rec, sp, ct2_translator)
+        return rec, sp, ct2_translator
+
+    def _translate_direct(self, rec: _LocalModelRecord, sp: Any, ct2_translator: Any, text: str) -> str:
         lines = text.splitlines()
         out_lines: list[str] = []
         for line in lines:
@@ -162,14 +208,32 @@ class OfflineTranslator:
             if not stripped:
                 out_lines.append("")
                 continue
-            hyps = argos_translate.apply_packaged_translation(
-                pkg,
-                stripped,
-                ct2_translator,
-                self._sentencizer,
+
+            sentences = _split_sentences(stripped)
+            tokenized = [sp.encode(sent, out_type=str) for sent in sentences]
+            target_prefix = [[rec.target_prefix]] * len(tokenized) if rec.target_prefix else None
+
+            results = ct2_translator.translate_batch(
+                tokenized,
+                target_prefix=target_prefix,
+                replace_unknowns=True,
+                max_batch_size=32,
+                batch_type="tokens",
+                beam_size=4,
                 num_hypotheses=1,
+                length_penalty=0.2,
             )
-            out_lines.append(hyps[0].value if hyps else stripped)
+
+            merged_tokens: list[str] = []
+            for r in results:
+                if r.hypotheses:
+                    merged_tokens.extend(r.hypotheses[0])
+
+            decoded = sp.decode(merged_tokens).replace("\u2581", " ")
+            if rec.target_prefix and decoded.startswith(rec.target_prefix):
+                decoded = decoded[len(rec.target_prefix) :]
+            out_lines.append(decoded.strip())
+
         return "\n".join(out_lines)
 
     def translate(self, text: str, source_lang: str = "auto", target_lang: str = "zh") -> TranslationResult:
@@ -197,11 +261,11 @@ class OfflineTranslator:
             )
 
         try:
-            with self._lock:
+            with self._infer_lock:
                 direct = self._get_pair_engine(detected, resolved_target)
                 if direct is not None:
-                    pkg, ct2 = direct
-                    out = self._translate_direct(pkg, ct2, raw)
+                    rec, sp, ct2 = direct
+                    out = self._translate_direct(rec, sp, ct2, raw)
                     return TranslationResult(
                         source_text=raw,
                         translated_text=out,
@@ -215,8 +279,8 @@ class OfflineTranslator:
                     leg1 = self._get_pair_engine(detected, "en")
                     leg2 = self._get_pair_engine("en", resolved_target)
                     if leg1 is not None and leg2 is not None:
-                        mid = self._translate_direct(leg1[0], leg1[1], raw)
-                        out = self._translate_direct(leg2[0], leg2[1], mid)
+                        mid = self._translate_direct(leg1[0], leg1[1], leg1[2], raw)
+                        out = self._translate_direct(leg2[0], leg2[1], leg2[2], mid)
                         return TranslationResult(
                             source_text=raw,
                             translated_text=out,
@@ -244,28 +308,24 @@ class OfflineTranslator:
             )
 
     def list_package_catalog(self) -> list[PackageInfo]:
-        """Return popular offline language pairs with their current local install state (works 100% offline)."""
-        installed_map: dict[tuple[str, str], str] = {}
-        with self._lock:
-            argos_pkg, _ = self._import_argos()
-            for p in argos_pkg.get_installed_packages():
-                installed_map[(p.from_code, p.to_code)] = str(getattr(p, "package_version", ""))
-
+        """Return popular offline language pairs with local install state (instant, 100% offline)."""
+        records = self._scan_installed_records()
         catalog: list[PackageInfo] = []
         seen: set[tuple[str, str]] = set()
         for f, t in POPULAR_PAIRS:
             seen.add((f, t))
+            rec = records.get((f, t))
             catalog.append(
                 PackageInfo(
                     from_code=f,
                     to_code=t,
                     from_name=language_name(f),
                     to_name=language_name(t),
-                    installed=(f, t) in installed_map,
-                    package_version=installed_map.get((f, t), ""),
+                    installed=rec is not None,
+                    package_version=rec.package_version if rec else "",
                 )
             )
-        for (f, t), ver in installed_map.items():
+        for (f, t), rec in records.items():
             if (f, t) not in seen:
                 catalog.append(
                     PackageInfo(
@@ -274,7 +334,7 @@ class OfflineTranslator:
                         from_name=language_name(f),
                         to_name=language_name(t),
                         installed=True,
-                        package_version=ver,
+                        package_version=rec.package_version,
                     )
                 )
         return catalog
@@ -285,11 +345,6 @@ class OfflineTranslator:
         lang_b: str,
         bidirectional: bool = True,
     ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-        """Compute (already_installed, missing) offline packs needed for lang_a <-> lang_b.
-
-        Uses direct pair when one side is English (or direct pack is already installed),
-        otherwise uses English as pivot (A->en + en->B) which works for all Argos languages.
-        """
         if lang_a == lang_b or lang_a == "auto" or lang_b == "auto":
             return [], []
 
@@ -314,13 +369,10 @@ class OfflineTranslator:
 
     def fetch_remote_catalog(self) -> list[PackageInfo]:
         """Fetch full catalog of all available Argos offline packages (requires network)."""
-        argos_pkg, _ = self._import_argos()
+        argos_pkg = self._import_argos_pkg()
         argos_pkg.update_package_index()
         available = argos_pkg.get_available_packages()
-        installed_map: dict[tuple[str, str], str] = {}
-        with self._lock:
-            for p in argos_pkg.get_installed_packages():
-                installed_map[(p.from_code, p.to_code)] = str(getattr(p, "package_version", ""))
+        records = self._scan_installed_records(force=True)
 
         catalog: list[PackageInfo] = []
         seen: set[tuple[str, str]] = set()
@@ -329,17 +381,17 @@ class OfflineTranslator:
             if pair in seen:
                 continue
             seen.add(pair)
+            rec = records.get(pair)
             catalog.append(
                 PackageInfo(
                     from_code=p.from_code,
                     to_code=p.to_code,
                     from_name=language_name(p.from_code),
                     to_name=language_name(p.to_code),
-                    installed=pair in installed_map,
-                    package_version=installed_map.get(pair, str(getattr(p, "package_version", ""))),
+                    installed=rec is not None,
+                    package_version=rec.package_version if rec else str(getattr(p, "package_version", "")),
                 )
             )
-        # Installed first, then alphabetical
         catalog.sort(key=lambda x: (not x.installed, x.from_code, x.to_code))
         return catalog
 
@@ -348,10 +400,9 @@ class OfflineTranslator:
         pairs: list[tuple[str, str]],
         progress_cb: Callable[[str], None] | None = None,
     ) -> list[tuple[str, str]]:
-        """Download and install multiple offline language packs in one batch."""
         if not pairs:
             return []
-        argos_pkg, _ = self._import_argos()
+        argos_pkg = self._import_argos_pkg()
         if progress_cb:
             progress_cb("正在更新离线语言包索引…")
         argos_pkg.update_package_index()
@@ -375,9 +426,10 @@ class OfflineTranslator:
                 progress_cb(
                     f"[{idx}/{total}] 正在安装 {language_name(from_code)} → {language_name(to_code)}…"
                 )
-            with self._lock:
+            with self._infer_lock:
                 argos_pkg.install_from_path(download_path)
-                self._ct2_cache.pop((from_code, to_code), None)
+                self._engine_cache.pop((from_code, to_code), None)
+            self._scan_installed_records(force=True)
             installed_now.append((from_code, to_code))
 
         if progress_cb:
@@ -390,21 +442,23 @@ class OfflineTranslator:
         to_code: str,
         progress_cb: Callable[[str], None] | None = None,
     ) -> None:
-        """Download and install an Argos offline translation package (requires network only during download)."""
         self.install_packages([(from_code, to_code)], progress_cb=progress_cb)
 
     def uninstall_package(self, from_code: str, to_code: str) -> None:
-        with self._lock:
-            argos_pkg, _ = self._import_argos()
-            for p in argos_pkg.get_installed_packages():
-                if p.from_code == from_code and p.to_code == to_code:
-                    argos_pkg.uninstall_package(p)
-                    self._ct2_cache.pop((from_code, to_code), None)
-                    return
+        rec = self._scan_installed_records().get((from_code, to_code))
+        if rec is None:
+            return
+        with self._infer_lock:
+            self._engine_cache.pop((from_code, to_code), None)
+            shutil.rmtree(rec.package_path, ignore_errors=True)
+        self._scan_installed_records(force=True)
 
 
 class HybridTranslator:
-    """Unified translation router switching seamlessly between offline Argos NMT and local Qwen LLM."""
+    """Unified translation router switching seamlessly between offline CTranslate2 and local Qwen LLM.
+
+    Automatically falls back to offline CTranslate2 if the local Qwen server is not running!
+    """
 
     def __init__(self, config: Any) -> None:
         from light_translate.core.llm_translator import LocalLLMTranslator
@@ -424,12 +478,32 @@ class HybridTranslator:
             return f"本地模型 · {short_model}"
         return "离线极速"
 
-    def translate(self, text: str, source_lang: str = "auto", target_lang: str = "zh") -> TranslationResult:
+    def translate(
+        self,
+        text: str,
+        source_lang: str = "auto",
+        target_lang: str = "zh",
+        auto_fallback: bool = True,
+    ) -> TranslationResult:
         if self.current_engine == "local_llm":
-            return self.llm_engine.translate(text, source_lang=source_lang, target_lang=target_lang)
+            res = self.llm_engine.translate(text, source_lang=source_lang, target_lang=target_lang)
+            if (
+                auto_fallback
+                and res.error
+                and "无法连接本地模型服务" in res.error
+                and self.offline_engine.can_translate_offline(res.detected_source_lang, res.target_lang)
+            ):
+                fallback = self.offline_engine.translate(
+                    text,
+                    source_lang=res.detected_source_lang,
+                    target_lang=res.target_lang,
+                )
+                if not fallback.error:
+                    fallback.fallback_note = "本地 Qwen 未启动，已自动切用离线极速"
+                    return fallback
+            return res
         return self.offline_engine.translate(text, source_lang=source_lang, target_lang=target_lang)
 
-    # Delegate Argos package management methods transparently
     def get_installed_pairs(self) -> list[tuple[str, str]]:
         return self.offline_engine.get_installed_pairs()
 

@@ -186,14 +186,16 @@ class ScreenshotOverlay(QWidget):
 class ScreenshotResultDialog(QDialog):
     """In-place screenshot translation viewer: renders translations directly onto the image."""
 
-    # seq, ocr_result | None, translated_blocks, joined_translation, detected_src, target_lang, elapsed_ms, error | None
-    _pipeline_done = Signal(int, object, object, str, str, str, int, object)
+    # seq, ocr_result | None, translated_blocks, joined_translation, detected_src, target_lang, elapsed_ms, fallback_note | None, error | None
+    _pipeline_done = Signal(int, object, object, str, str, str, int, object, object)
     request_resnip = Signal()
+    engine_changed = Signal(str)
 
     def __init__(
         self,
         ocr_engine: OfflineOCREngine,
         translator: Any,
+        config: Any | None = None,
         on_translated: Callable[[TranslationResult], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -204,6 +206,7 @@ class ScreenshotResultDialog(QDialog):
 
         self._ocr = ocr_engine
         self._translator = translator
+        self._config = config
         self._on_translated = on_translated
         self._seq = 0
 
@@ -213,6 +216,13 @@ class ScreenshotResultDialog(QDialog):
         self._ocr_result: OCRResult | None = None
         self._translated_text_all: str = ""
         self._view_mode: str = "translated"  # "translated" | "original" | "text"
+        self._last_render_key: tuple[int, int, int] | None = None
+
+        # Debounce resize scaling to prevent QScrollArea scrollbar/resize feedback storms
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(45)
+        self._resize_timer.timeout.connect(self._display_current_pixmap)
 
         self._pipeline_done.connect(self._on_pipeline_done)
         self._build_ui()
@@ -250,6 +260,13 @@ class ScreenshotResultDialog(QDialog):
         self._btn_view_text.setCheckable(True)
         self._btn_view_text.clicked.connect(lambda: self._set_view_mode("text"))
         top.addWidget(self._btn_view_text)
+
+        self._engine_combo = QComboBox()
+        self._engine_combo.setMinimumWidth(96)
+        self._engine_combo.addItem("离线极速", "offline")
+        self._engine_combo.addItem("本地 Qwen", "local_llm")
+        self._engine_combo.currentIndexChanged.connect(self._on_engine_changed)
+        top.addWidget(self._engine_combo)
 
         self._target_combo = QComboBox()
         self._target_combo.setMinimumWidth(92)
@@ -358,13 +375,21 @@ class ScreenshotResultDialog(QDialog):
             self._stack.setCurrentIndex(0)
             self._display_current_pixmap()
 
-    def _display_current_pixmap(self) -> None:
-        pix = self._translated_pixmap if (self._view_mode == "translated" and self._translated_pixmap is not None) else self._orig_pixmap
+    def _display_current_pixmap(self, force: bool = False) -> None:
+        pix = (
+            self._translated_pixmap
+            if (self._view_mode == "translated" and self._translated_pixmap is not None)
+            else self._orig_pixmap
+        )
         if pix is None:
             return
-        # Fit gently inside viewport while keeping sharp 1:1 display for normal-sized screenshots
-        avail_w = max(480, self._scroll.viewport().width() - 12)
-        avail_h = max(300, self._scroll.viewport().height() - 12)
+        avail_w = max(480, self._scroll.viewport().width() - 16)
+        avail_h = max(300, self._scroll.viewport().height() - 16)
+        render_key = (pix.cacheKey(), avail_w, avail_h)
+        if not force and render_key == self._last_render_key:
+            return
+        self._last_render_key = render_key
+
         if pix.width() > avail_w or pix.height() > avail_h:
             scaled = pix.scaled(
                 avail_w,
@@ -379,7 +404,28 @@ class ScreenshotResultDialog(QDialog):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if self._view_mode != "text":
-            self._display_current_pixmap()
+            self._resize_timer.start()
+
+    def _sync_engine_combo(self) -> None:
+        if self._config is None:
+            return
+        idx = self._engine_combo.findData(self._config.translation_engine)
+        if idx >= 0 and self._engine_combo.currentIndex() != idx:
+            self._engine_combo.blockSignals(True)
+            self._engine_combo.setCurrentIndex(idx)
+            self._engine_combo.blockSignals(False)
+
+    def _on_engine_changed(self) -> None:
+        if self._config is None:
+            return
+        engine = str(self._engine_combo.currentData() or "offline")
+        if engine != self._config.translation_engine:
+            self._config.translation_engine = engine
+            self._config.save()
+            self.engine_changed.emit(engine)
+        if self._pil_img is not None and self._ocr_result is not None:
+            self._status.setText("正在切换引擎重新生成译图…")
+            self._run_ocr_and_translate(reuse_ocr=True)
 
     def process_capture(self, pil_img: Image.Image, pixmap: QPixmap, target_lang: str = "zh") -> None:
         self._pil_img = pil_img
@@ -387,7 +433,9 @@ class ScreenshotResultDialog(QDialog):
         self._translated_pixmap = None
         self._ocr_result = None
         self._translated_text_all = ""
+        self._last_render_key = None
 
+        self._sync_engine_combo()
         idx = self._target_combo.findData(target_lang)
         if idx >= 0:
             self._target_combo.blockSignals(True)
@@ -398,16 +446,13 @@ class ScreenshotResultDialog(QDialog):
         self._refresh_view_buttons()
         self._stack.setCurrentIndex(0)
 
-        # Size window comfortably around the screenshot
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         max_w = int(screen.availableGeometry().width() * 0.82) if screen else 1200
         max_h = int(screen.availableGeometry().height() * 0.82) if screen else 800
-        target_w = max(620, min(max_w, pixmap.width() + 72))
+        target_w = max(660, min(max_w, pixmap.width() + 72))
         target_h = max(420, min(max_h, pixmap.height() + 148))
         self.resize(target_w, target_h)
 
-        # Show original image immediately while OCR & translation runs
-        self._img_label.setPixmap(pixmap)
         self._ocr_view.setPlainText("")
         self._trans_view.setPlainText("正在识别并生成译图…")
         self._status.setText("正在离线识别图片文字并生成译图…")
@@ -415,7 +460,7 @@ class ScreenshotResultDialog(QDialog):
         self.show()
         self.raise_()
         self.activateWindow()
-        self._display_current_pixmap()
+        self._display_current_pixmap(force=True)
 
         self._run_ocr_and_translate(reuse_ocr=False)
 
@@ -437,7 +482,11 @@ class ScreenshotResultDialog(QDialog):
         def _worker() -> None:
             t0 = time.perf_counter()
             try:
+                if seq != self._seq:
+                    return
                 ocr_res = cached_ocr if cached_ocr is not None else self._ocr.recognize(pil_img)
+                if seq != self._seq:
+                    return
                 if not ocr_res.blocks:
                     self._pipeline_done.emit(
                         seq,
@@ -447,11 +496,11 @@ class ScreenshotResultDialog(QDialog):
                         "en",
                         preferred_target,
                         int((time.perf_counter() - t0) * 1000),
+                        None,
                         "截图区域内未识别到文字，请尝试放大框选区域。",
                     )
                     return
 
-                # Detect overall language across all OCR blocks so every block translates consistently
                 joined_src = "\n".join(b.text for b in ocr_res.blocks)
                 detected_src = detect_language(joined_src)
                 resolved_target = smart_target_language(detected_src, preferred_target)
@@ -459,8 +508,11 @@ class ScreenshotResultDialog(QDialog):
                 translated_blocks: list[TranslatedBlock] = []
                 out_lines: list[str] = []
                 first_err: str | None = None
+                fallback_note: str | None = None
 
                 for blk in ocr_res.blocks:
+                    if seq != self._seq:
+                        return
                     res = self._translator.translate(
                         blk.text,
                         source_lang=detected_src,
@@ -469,6 +521,8 @@ class ScreenshotResultDialog(QDialog):
                     if res.error:
                         first_err = res.error
                         break
+                    if res.fallback_note and not fallback_note:
+                        fallback_note = res.fallback_note
                     t_txt = res.translated_text.strip() or blk.text
                     translated_blocks.append(TranslatedBlock(block=blk, translated_text=t_txt))
                     out_lines.append(t_txt)
@@ -482,6 +536,7 @@ class ScreenshotResultDialog(QDialog):
                     detected_src,
                     resolved_target,
                     elapsed_ms,
+                    fallback_note,
                     first_err,
                 )
             except Exception as exc:
@@ -493,6 +548,7 @@ class ScreenshotResultDialog(QDialog):
                     "en",
                     preferred_target,
                     int((time.perf_counter() - t0) * 1000),
+                    None,
                     f"截屏翻译失败：{exc}",
                 )
 
@@ -507,6 +563,7 @@ class ScreenshotResultDialog(QDialog):
         detected_src: str,
         resolved_target: str,
         elapsed_ms: int,
+        fallback_note: str | None,
         err: str | None,
     ) -> None:
         if seq != self._seq:
@@ -527,14 +584,14 @@ class ScreenshotResultDialog(QDialog):
             f"译文（{language_name(detected_src)} → {language_name(resolved_target)}）"
         )
 
-        # Render translated text directly onto the screenshot on the GUI thread!
         if self._pil_img is not None and translated_blocks:
             self._translated_pixmap = render_translated_image(self._pil_img, translated_blocks)
             if self._view_mode == "translated":
-                self._display_current_pixmap()
+                self._display_current_pixmap(force=True)
 
+        prefix = f"{fallback_note} · " if fallback_note else ""
         self._status.setText(
-            f"译图完成 · {len(translated_blocks)} 处区域 · {language_name(detected_src)} → {language_name(resolved_target)} · {elapsed_ms} ms"
+            f"{prefix}译图完成 · {len(translated_blocks)} 处 · {language_name(detected_src)} → {language_name(resolved_target)} · {elapsed_ms} ms"
         )
 
         if self._on_translated and ocr_res is not None and joined_translation:

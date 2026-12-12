@@ -39,7 +39,6 @@ def get_clipboard_seq() -> int:
 
 def send_safe_ctrl_c() -> None:
     """Send a clean Ctrl+C without leaving any modifier key stuck."""
-    # Wait briefly if user is still holding Alt (e.g. from Alt+D hotkey)
     deadline = time.perf_counter() + 0.35
     while time.perf_counter() < deadline:
         alt_down = bool(_user32.GetAsyncKeyState(_VK_MENU) & 0x8000)
@@ -61,18 +60,14 @@ def send_safe_ctrl_c() -> None:
 
 
 class SelectionMonitor(QObject):
-    """Global mouse selection detector + global hotkeys for Windows.
+    """Non-blocking global mouse selection detector + global hotkeys for Windows.
 
-    In 'icon' mode (default), mouse selection NEVER touches the clipboard or sends Ctrl+C —
-    it only notifies the UI to show the floating bubble. Clipboard copy is ONLY performed
-    when the user explicitly clicks the bubble or triggers the Alt+D hotkey.
+    - Only emits dismiss_bubble when the floating bubble is actually visible (zero overhead on normal clicks).
+    - Restarts global hotkeys off the Qt GUI thread so saving settings / tray toggles NEVER block the UI.
     """
 
-    # Emitted in 'icon' mode on drag/double-click (zero clipboard interference!)
     selection_hint = Signal(int, int)  # x, y
-    # Emitted when user clicks elsewhere (to dismiss floating bubble)
     dismiss_bubble = Signal()
-    # Emitted when immediate capture+translate is requested (Alt+D or 'direct' mode)
     request_capture_translate = Signal(int, int)  # x, y
 
     hotkey_screenshot = Signal()
@@ -84,14 +79,20 @@ class SelectionMonitor(QObject):
         self._own_pid = os.getpid()
         self._enabled = True
         self._mode = "icon"  # "icon" | "direct" | "hotkey_only"
+        self._bubble_visible = False
         self._mouse_listener: mouse.Listener | None = None
         self._hotkey_listener: keyboard.GlobalHotKeys | None = None
+        self._hotkey_lock = threading.Lock()
+        self._hotkey_signature: tuple[str, str, str, str] | None = None
 
         # Mouse gesture tracking
         self._press_pos: tuple[int, int] | None = None
         self._press_time: float = 0.0
         self._last_click_pos: tuple[int, int] | None = None
         self._last_click_time: float = 0.0
+
+    def set_bubble_visible(self, visible: bool) -> None:
+        self._bubble_visible = visible
 
     def configure(
         self,
@@ -105,12 +106,11 @@ class SelectionMonitor(QObject):
     ) -> None:
         self._enabled = enabled
         self._mode = mode
-        self._restart_hotkeys(
-            hotkey_selection=hotkey_selection,
-            hotkey_screenshot=hotkey_screenshot,
-            hotkey_show_main=hotkey_show_main,
-            hotkey_minimal=hotkey_minimal,
-        )
+        sig = (hotkey_selection, hotkey_screenshot, hotkey_show_main, hotkey_minimal)
+        # Skip restarting Windows keyboard hook if hotkeys didn't actually change!
+        if sig == self._hotkey_signature:
+            return
+        self._restart_hotkeys_async(*sig)
 
     def start(
         self,
@@ -128,60 +128,64 @@ class SelectionMonitor(QObject):
             self._mouse_listener = mouse.Listener(on_click=self._on_click)
             self._mouse_listener.daemon = True
             self._mouse_listener.start()
-        self._restart_hotkeys(
-            hotkey_selection=hotkey_selection,
-            hotkey_screenshot=hotkey_screenshot,
-            hotkey_show_main=hotkey_show_main,
-            hotkey_minimal=hotkey_minimal,
-        )
+        self._restart_hotkeys_async(hotkey_selection, hotkey_screenshot, hotkey_show_main, hotkey_minimal)
 
     def stop(self) -> None:
-        if self._mouse_listener is not None:
-            try:
-                self._mouse_listener.stop()
-            except Exception:
-                pass
-            self._mouse_listener = None
-        if self._hotkey_listener is not None:
-            try:
-                self._hotkey_listener.stop()
-            except Exception:
-                pass
-            self._hotkey_listener = None
+        # Stop listeners asynchronously with daemon threads so app quit never hangs on Windows hooks
+        ml = self._mouse_listener
+        self._mouse_listener = None
+        if ml is not None:
+            threading.Thread(target=self._safe_stop_listener, args=(ml,), daemon=True).start()
 
-    def _restart_hotkeys(
+        with self._hotkey_lock:
+            hl = self._hotkey_listener
+            self._hotkey_listener = None
+            self._hotkey_signature = None
+        if hl is not None:
+            threading.Thread(target=self._safe_stop_listener, args=(hl,), daemon=True).start()
+
+    @staticmethod
+    def _safe_stop_listener(listener) -> None:
+        try:
+            listener.stop()
+        except Exception:
+            pass
+
+    def _restart_hotkeys_async(
         self,
-        *,
         hotkey_selection: str,
         hotkey_screenshot: str,
         hotkey_show_main: str,
         hotkey_minimal: str,
     ) -> None:
-        if self._hotkey_listener is not None:
-            try:
-                self._hotkey_listener.stop()
-            except Exception:
-                pass
-            self._hotkey_listener = None
+        def _worker() -> None:
+            with self._hotkey_lock:
+                self._hotkey_signature = (hotkey_selection, hotkey_screenshot, hotkey_show_main, hotkey_minimal)
+                if self._hotkey_listener is not None:
+                    self._safe_stop_listener(self._hotkey_listener)
+                    self._hotkey_listener = None
 
-        mapping = {}
-        if hotkey_selection:
-            mapping[hotkey_selection] = self._on_hotkey_selection
-        if hotkey_screenshot:
-            mapping[hotkey_screenshot] = self._on_hotkey_screenshot
-        if hotkey_show_main:
-            mapping[hotkey_show_main] = self._on_hotkey_show_main
-        if hotkey_minimal:
-            mapping[hotkey_minimal] = self._on_hotkey_minimal
+                mapping = {}
+                if hotkey_selection:
+                    mapping[hotkey_selection] = self._on_hotkey_selection
+                if hotkey_screenshot:
+                    mapping[hotkey_screenshot] = self._on_hotkey_screenshot
+                if hotkey_show_main:
+                    mapping[hotkey_show_main] = self._on_hotkey_show_main
+                if hotkey_minimal:
+                    mapping[hotkey_minimal] = self._on_hotkey_minimal
 
-        if not mapping:
-            return
-        try:
-            self._hotkey_listener = keyboard.GlobalHotKeys(mapping)
-            self._hotkey_listener.daemon = True
-            self._hotkey_listener.start()
-        except Exception:
-            self._hotkey_listener = None
+                if not mapping:
+                    return
+                try:
+                    listener = keyboard.GlobalHotKeys(mapping)
+                    listener.daemon = True
+                    listener.start()
+                    self._hotkey_listener = listener
+                except Exception:
+                    self._hotkey_listener = None
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_hotkey_selection(self) -> None:
         x, y = _get_cursor_pos()
@@ -200,7 +204,7 @@ class SelectionMonitor(QObject):
         if not self._enabled or self._mode == "hotkey_only":
             return
         if button != mouse.Button.left:
-            if pressed:
+            if pressed and self._bubble_visible:
                 self.dismiss_bubble.emit()
             return
 
@@ -208,8 +212,8 @@ class SelectionMonitor(QObject):
         if pressed:
             self._press_pos = (x, y)
             self._press_time = now
-            # Dismiss previous bubble if clicking outside our own app
-            if _get_foreground_pid() != self._own_pid:
+            # Only emit cross-thread Qt signal if the bubble is actually open!
+            if self._bubble_visible and _get_foreground_pid() != self._own_pid:
                 self.dismiss_bubble.emit()
             return
 
@@ -219,7 +223,6 @@ class SelectionMonitor(QObject):
         px, py = self._press_pos
         self._press_pos = None
 
-        # Ignore selections inside our own app windows
         if _get_foreground_pid() == self._own_pid:
             return
 
@@ -246,5 +249,4 @@ class SelectionMonitor(QObject):
             if self._mode == "direct":
                 self.request_capture_translate.emit(x, y)
             else:
-                # Icon mode: NEVER touch clipboard until user clicks the bubble!
                 self.selection_hint.emit(x, y)
